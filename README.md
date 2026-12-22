@@ -1,6 +1,6 @@
 # ERDForge — AI-Assisted ERD Design & Visualization Studio
 
-ERDForge is a local-first Entity-Relationship Diagram (ERD) design, review, and export studio built with React 18, strict TypeScript, Vite, Tailwind CSS, Zustand, Dexie (IndexedDB), `@xyflow/react`, ELK.js, Monaco Editor, and Cloudflare Workers.
+ERDForge is a local-first Entity-Relationship Diagram (ERD) design, review, and export studio built with React 18, strict TypeScript, Vite, Tailwind CSS, Zustand, Dexie (IndexedDB), `@xyflow/react`, ELK.js, and Cloudflare Workers.
 
 A new installation opens to a **blank project**—no bundled Pharmacy Chain or other demo schema is injected. Start by describing a database to Gemini, pasting SQL/JSON/DBML, importing a schema file, or adding tables directly on the canvas. The visual editor supports draggable table cards, table-to-table relationship creation, schema review, undo/redo, and SQL/diagram export.
 

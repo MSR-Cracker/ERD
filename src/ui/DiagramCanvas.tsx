@@ -169,6 +169,73 @@ function getVisibleModel(schema: SchemaModel, filter: EntityFilter) {
   return { entities, relationships, specializations };
 }
 
+export interface DiagramElementOptions {
+  compact: boolean;
+  expandedIds: ReadonlySet<string>;
+  lockedIds: ReadonlySet<string>;
+  locale: CanvasLocale;
+  groupByNode?: ReadonlyMap<string, string>;
+  onToggleExpanded: (id: string) => void;
+  onRenameEntity?: ((entityId: string, nextName: string) => void) | undefined;
+  onHoverRelationship: (id: string | null) => void;
+  onEditRelationshipLabel: (relationshipId: string, nextLabel: string) => void;
+}
+
+/**
+ * Builds React Flow nodes/edges synchronously from the schema. This must not
+ * depend on the async ELK layout: tables have to appear as soon as the schema
+ * state changes, with layout only refining positions afterwards.
+ */
+export function buildDiagramElements(
+  visibleModel: ReturnType<typeof getVisibleModel>,
+  positions: Record<string, DiagramPosition>,
+  options: DiagramElementOptions,
+): { nodes: EntityFlowNode[]; edges: DiagramFlowEdge[] } {
+  const nodes: EntityFlowNode[] = visibleModel.entities.map((entity, index) => ({
+    id: entity.id,
+    type: 'entity',
+    selected: false,
+    position: positions[entity.id] ?? { x: 80 + (index % 3) * 360, y: 80 + Math.floor(index / 3) * 320 },
+    draggable: !options.lockedIds.has(entity.id),
+    data: {
+      entity,
+      compact: options.compact,
+      expanded: options.expandedIds.has(entity.id),
+      locked: options.lockedIds.has(entity.id),
+      highlighted: false,
+      dimmed: false,
+      locale: options.locale,
+      groupName: options.groupByNode?.get(entity.id),
+      onToggleExpanded: options.onToggleExpanded,
+      onRenameEntity: options.onRenameEntity,
+    },
+  }));
+  const isa = options.locale === 'ar' ? 'جدول فرعي' : 'Subtype';
+  const edges: DiagramFlowEdge[] = [
+    ...visibleModel.relationships.map((relation) => ({
+      id: relation.id,
+      type: 'relationship' as const,
+      selected: false,
+      source: relation.from,
+      sourceHandle: 'out',
+      target: relation.to,
+      targetHandle: 'in',
+      data: { relation, highlighted: false, dimmed: false, onHover: options.onHoverRelationship, onEditLabel: options.onEditRelationshipLabel } as RelationshipEdgeData,
+    })),
+    ...visibleModel.specializations.flatMap((specialization) => specialization.children.map((childId) => ({
+      id: `specialization:${specialization.parent}:${childId}`,
+      type: 'specialization' as const,
+      selected: false,
+      source: specialization.parent,
+      sourceHandle: 'out',
+      target: childId,
+      targetHandle: 'in',
+      data: { specialization, label: isa, highlighted: false, dimmed: false },
+    }))),
+  ];
+  return { nodes, edges };
+}
+
 function SubjectAreaZones({ areas, nodes, visible }: { areas: SubjectArea[]; nodes: EntityFlowNode[]; visible: boolean }) {
   if (!visible || areas.length === 0 || nodes.length === 0) return null;
   const zones = areas.flatMap((area) => {
@@ -356,6 +423,33 @@ function CanvasInner({
       if (currentRequest === requestId.current) setLayoutBusy(false);
     }
   }, [visibleModel, layoutMode, expandedIds, compact, setNodes, setEdges, flow, onRenameEntity, onEditRelationshipLabel, schema.id]);
+
+  // Render tables/relations synchronously whenever the schema changes so an
+  // applied AI patch is visible immediately; the async ELK layout below only
+  // refines positions and must never gate whether tables appear.
+  useEffect(() => {
+    const existing = new Map(flow.getNodes().map((node) => [node.id, node.position] as const));
+    const saved = readCanvasPositions(schema.id);
+    const positions: Record<string, DiagramPosition> = {};
+    for (const entity of visibleModel.entities) {
+      const position = existing.get(entity.id) ?? saved[entity.id];
+      if (position) positions[entity.id] = position;
+    }
+    const elements = buildDiagramElements(visibleModel, positions, {
+      compact,
+      expandedIds,
+      lockedIds: lockedIdsRef.current,
+      locale: localeRef.current,
+      groupByNode: groupByNode.current,
+      onToggleExpanded: (id: string) => setExpandedIds((current) => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; }),
+      onRenameEntity,
+      onHoverRelationship: setHoveredRelationship,
+      onEditRelationshipLabel,
+    });
+    setNodes(elements.nodes);
+    setEdges(elements.edges);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleModel]);
 
   useEffect(() => {
     void runLayout();
