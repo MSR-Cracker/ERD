@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowDownToLine,
   Check,
+  ChevronRight,
   Database,
   ExternalLink,
   Eye,
@@ -29,10 +30,20 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
+import './ui/flow.css';
 import { APP_COPY, type AppCopy, type CanvasLocale } from './i18n';
-import DiagramCanvas, { clearCanvasPositions } from './ui/DiagramCanvas';
+function clearCanvasPositions(projectId: string): void {
+  try {
+    localStorage.removeItem(`erdforge-canvas-positions:${projectId}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
 import { assertSchemaModel } from './model/schema';
-import type { Entity, Relationship, SchemaModel } from './model/types';
+import type { Entity, Relationship, SchemaModel, SchemaPatch } from './model/types';
+import type { UserRequirements } from './ai/pipeline/types';
+import type { SelfReviewResult } from './ai/pipeline/review';
+import type { FlowMode } from './ui/FlowSteps';
 import { analyzeSchema } from './model/rules';
 import { generateDDL, type SQLDialect } from './exporters/ddl';
 import { downloadBlob, safeFilename, type DiagramExporter } from './exporters/diagram';
@@ -44,6 +55,11 @@ import {
   saveStoredAIConfig,
 } from './ai/client';
 
+const DiagramCanvas = lazy(() => import('./ui/DiagramCanvas'));
+const DescribeStep = lazy(() => import('./ui/FlowSteps').then((m) => ({ default: m.DescribeStep })));
+const RequirementsStep = lazy(() => import('./ui/FlowSteps').then((m) => ({ default: m.RequirementsStep })));
+const DiagramInfoPanel = lazy(() => import('./ui/FlowSteps').then((m) => ({ default: m.DiagramInfoPanel })));
+const ExportStep = lazy(() => import('./ui/FlowSteps').then((m) => ({ default: m.ExportStep })));
 const AIProposalPanel = lazy(() => import('./ui/AIProposalPanel'));
 const ManualInspector = lazy(() => import('./ui/ManualInspector'));
 const RelationshipDialog = lazy(() => import('./ui/RelationshipDialog'));
@@ -243,7 +259,7 @@ function StudioCodeEditor({
   );
 }
 
-type StudioView = 'diagram' | 'editor' | 'projects';
+type StudioView = 'home' | 'requirements' | 'diagram' | 'export' | 'editor' | 'projects';
 
 export default function App() {
   const schema = useSchemaStore((state) => state.schema);
@@ -264,7 +280,7 @@ export default function App() {
   const clearToast = useSchemaStore((state) => state.clearToast);
   const lastError = useSchemaStore((state) => state.lastError);
 
-  const [studioView, setStudioView] = useState<StudioView>('diagram');
+  const [studioView, setStudioView] = useState<StudioView>('home');
   const [dark, setDark] = useState<boolean>(detectInitialTheme);
   const [locale, setLocale] = useState<CanvasLocale>(detectInitialLocale);
   const [format, setFormat] = useState<ParserFormat>('auto');
@@ -310,6 +326,18 @@ export default function App() {
   const [settingsSavedNotice, setSettingsSavedNotice] = useState(false);
 
   const [pendingGeneratedModel, setPendingGeneratedModel] = useState<SchemaModel | null>(null);
+
+  // Guided flow state: describe -> requirements -> diagram -> export.
+  const [flowMode, setFlowMode] = useState<FlowMode>('local');
+  const [flowPrivacy, setFlowPrivacy] = useState(false);
+  const [flowDescription, setFlowDescription] = useState('');
+  const [flowRequirements, setFlowRequirements] = useState<UserRequirements | null>(null);
+  const [flowRequirementsSource, setFlowRequirementsSource] = useState<FlowMode>('local');
+  const [flowDiagnostics, setFlowDiagnostics] = useState<string[]>([]);
+  const [flowBusy, setFlowBusy] = useState(false);
+  const [flowError, setFlowError] = useState<string | null>(null);
+  const [flowDecisions, setFlowDecisions] = useState<string[]>([]);
+  const [flowReview, setFlowReview] = useState<SelfReviewResult | null>(null);
 
   const anyOperationBusy = parseBusy || (aiDialogOpen && aiBusy) || (exportOpen && exportBusy);
 
@@ -541,7 +569,9 @@ export default function App() {
       replaceSchema({
         ...nextModel,
         id: activeProjectId,
-        name: schema.name || nextModel.name,
+        name: nextModel.name && !/^(untitled project|generated erd schema|imported schema)$/i.test(nextModel.name)
+          ? nextModel.name
+          : (schema.name || nextModel.name),
       });
     } else {
       const merged = mergeSchemas(schema, nextModel);
@@ -724,6 +754,96 @@ export default function App() {
     setSourceError(false);
   }, [applyOperations]);
 
+
+  const analyzeRequirements = useCallback(async (description: string) => {
+    if (flowBusy) return;
+    if (flowMode === 'ai' && !flowPrivacy) {
+      setFlowError(locale === 'ar' ? 'فعّل موافقة الخصوصية أولًا أو اختر الوضع المحلي.' : 'Enable privacy consent first, or choose local mode.');
+      return;
+    }
+    setFlowBusy(true);
+    setFlowError(null);
+    setFlowDescription(description);
+    handleSourceChange(description);
+    try {
+      const pipeline = await import('./ai/pipeline');
+      if (flowMode === 'ai') {
+        const client = pipeline.createPipelineClient();
+        const requirements = await client.analyzeRequirements(description, {
+          privacyAcknowledged: true,
+          language: locale,
+        });
+        setFlowRequirements(requirements);
+        setFlowRequirementsSource('ai');
+        setFlowDiagnostics([]);
+      } else {
+        const local = pipeline.localRequirements(description, locale);
+        setFlowRequirements(local.requirements);
+        setFlowRequirementsSource('local');
+        setFlowDiagnostics(local.diagnostics.map((d) => d.message));
+      }
+      setStudioView('requirements');
+    } catch (error) {
+      setFlowError(error instanceof Error ? error.message : (locale === 'ar' ? 'تعذّر تحليل المتطلبات.' : 'Requirements analysis failed.'));
+    } finally {
+      setFlowBusy(false);
+    }
+  }, [flowBusy, flowMode, flowPrivacy, locale, handleSourceChange]);
+
+  const generateFromRequirements = useCallback(async (edited: UserRequirements, dirty: boolean) => {
+    if (flowBusy) return;
+    if (flowMode === 'ai' && !flowPrivacy) {
+      setFlowError(locale === 'ar' ? 'فعّل موافقة الخصوصية أولًا أو اختر الوضع المحلي.' : 'Enable privacy consent first, or choose local mode.');
+      return;
+    }
+    setFlowBusy(true);
+    setFlowError(null);
+    try {
+      const pipeline = await import('./ai/pipeline');
+      let relationalModel: SchemaModel;
+      let decisions: string[];
+      let review: SelfReviewResult;
+      if (flowMode === 'ai') {
+        const client = pipeline.createPipelineClient();
+        const eer = await client.designEer({ requirements: edited }, { privacyAcknowledged: true, language: locale });
+        const relational = await client.convertToRelational(eer, { privacyAcknowledged: true, language: locale });
+        relationalModel = pipeline.relationalDesignToSchemaModel(relational);
+        decisions = pipeline.explainRelationalConversion(relational);
+        review = pipeline.selfReviewSchema(relationalModel);
+      } else {
+        const composed = dirty
+          ? [
+              edited.title,
+              edited.problemStatement,
+              ...edited.suggestedEntities.map((e) => `${e.name}: ${e.description}`),
+              ...edited.operations.map((o) => o.name),
+              ...edited.businessRules.map((r) => r.statement),
+            ].join('\n')
+          : (flowDescription || edited.problemStatement);
+        const result = pipeline.runLocalPipeline(composed, locale);
+        relationalModel = result.relationalModel;
+        decisions = pipeline.explainRelationalConversion(result.relational);
+        review = result.review;
+        setFlowDiagnostics(result.diagnostics);
+      }
+      if (relationalModel.entities.length === 0) {
+        throw new Error(locale === 'ar' ? 'لم يتم توليد أي جداول — عدّل الوصف أو الكيانات وحاول مجددًا.' : 'No tables were generated — edit the description or entities and retry.');
+      }
+      setFlowRequirements(edited);
+      setFlowDecisions(decisions);
+      setFlowReview(review);
+      commitGeneratedModel({ ...relationalModel, name: edited.title || relationalModel.name }, 'replace');
+    } catch (error) {
+      setFlowError(error instanceof Error ? error.message : (locale === 'ar' ? 'تعذّر توليد المخطط.' : 'Diagram generation failed.'));
+    } finally {
+      setFlowBusy(false);
+    }
+  }, [flowBusy, flowMode, flowPrivacy, flowDescription, locale, commitGeneratedModel]);
+
+  const applyApprovedPatch = useCallback((patch: SchemaPatch) => {
+    applyOperations(patch.operations);
+  }, [applyOperations]);
+
   const editorValue = activeTab === 'source' ? source : activeTab === 'sql' ? sqlCode : modelCode;
   const editorLabel = activeTab === 'source' ? copy.source : activeTab === 'sql' ? copy.dbmlCode : copy.modelJson;
 
@@ -737,16 +857,6 @@ export default function App() {
         </div>
 
         <nav className="studio-view-tabs" aria-label={locale === 'ar' ? 'شاشات الموقع' : 'Views'}>
-          <button
-            type="button"
-            disabled={anyOperationBusy}
-            className={`studio-view-tab ${studioView === 'diagram' ? 'is-active' : ''}`}
-            onClick={() => setStudioView('diagram')}
-          >
-            <Workflow size={13} />
-            <span>{locale === 'ar' ? 'المخطط' : 'Diagram'}</span>
-            <small className="tab-count-pill">{schema.entities.length}</small>
-          </button>
           <button
             type="button"
             disabled={anyOperationBusy}
@@ -784,7 +894,7 @@ export default function App() {
             className="outline-button export-open-button"
             type="button"
             disabled={anyOperationBusy}
-            onClick={() => setExportOpen(true)}
+            onClick={() => setStudioView('export')}
             aria-label={locale === 'ar' ? 'تصدير المخطط' : 'Export'}
           >
             <ArrowDownToLine size={13} />
@@ -804,12 +914,101 @@ export default function App() {
       </header>
 
       {/* MAIN STUDIO BODY */}
+      <nav className="flow-stepbar" aria-label={locale === 'ar' ? 'خطوات إنشاء قاعدة البيانات' : 'Database creation steps'}>
+        {([
+          ['home', locale === 'ar' ? 'وصف' : 'Describe'],
+          ['requirements', locale === 'ar' ? 'متطلبات' : 'Requirements'],
+          ['diagram', locale === 'ar' ? 'مخطط' : 'Diagram'],
+          ['export', locale === 'ar' ? 'تصدير' : 'Export'],
+        ] as Array<[StudioView, string]>).map(([view, label], index, steps) => {
+          const order: StudioView[] = ['home', 'requirements', 'diagram', 'export'];
+          const currentIndex = order.indexOf(studioView);
+          const state = studioView === view ? 'is-active' : index < currentIndex ? 'is-done' : '';
+          return (
+            <span key={view} style={{ display: 'contents' }}>
+              <button
+                type="button"
+                disabled={anyOperationBusy || flowBusy}
+                className={`flow-step ${state}`}
+                aria-current={studioView === view ? 'step' : undefined}
+                onClick={() => setStudioView(view)}
+              >
+                <span className="flow-step-num">{index < currentIndex ? <Check size={12} /> : index + 1}</span>
+                <span>{label}</span>
+                {view === 'diagram' && schema.entities.length > 0 && <small className="tab-count-pill">{schema.entities.length}</small>}
+              </button>
+              {index < steps.length - 1 && <ChevronRight size={14} className="flow-step-arrow" aria-hidden="true" />}
+            </span>
+          );
+        })}
+      </nav>
+
       <div className="studio-body">
+        {studioView === 'home' && (
+          <Suspense fallback={<div className="editor-loading" role="status">{copy.creating}</div>}>
+            <DescribeStep
+              locale={locale}
+              initialText={flowDescription || source}
+              entityCount={schema.entities.length}
+              busy={flowBusy}
+              error={flowError}
+              mode={flowMode}
+              privacy={flowPrivacy}
+              onModeChange={setFlowMode}
+              onPrivacyChange={setFlowPrivacy}
+              onAnalyze={(description) => void analyzeRequirements(description)}
+              onOpenDiagram={() => setStudioView('diagram')}
+              onOpenEditor={() => setStudioView('editor')}
+              onOpenProjects={() => setStudioView('projects')}
+            />
+          </Suspense>
+        )}
+        {studioView === 'requirements' && (
+          flowRequirements ? (
+            <Suspense fallback={<div className="editor-loading" role="status">{copy.creating}</div>}>
+              <RequirementsStep
+                locale={locale}
+                requirements={flowRequirements}
+                source={flowRequirementsSource}
+                diagnostics={flowDiagnostics}
+                busy={flowBusy}
+                error={flowError}
+                mode={flowMode}
+                privacy={flowPrivacy}
+                onModeChange={setFlowMode}
+                onPrivacyChange={setFlowPrivacy}
+                onBack={() => setStudioView('home')}
+                onGenerate={(edited, dirty) => void generateFromRequirements(edited, dirty)}
+              />
+            </Suspense>
+          ) : (
+            <section className="flow-page">
+              <div className="flow-card">
+                <h1>{locale === 'ar' ? 'ابدأ بوصف النظام أولًا' : 'Start by describing the system'}</h1>
+                <p className="flow-lede">{locale === 'ar' ? 'اكتب وصفًا بسيطًا أو اختر مثالًا جاهزًا، وهنولّد المتطلبات هنا للمراجعة والتعديل.' : 'Write a simple description or pick a ready example, and requirements will appear here for review.'}</p>
+                <button type="button" className="primary-button flow-primary" onClick={() => setStudioView('home')}>
+                  {locale === 'ar' ? 'روح لخطوة الوصف' : 'Go to describe step'}
+                </button>
+              </div>
+            </section>
+          )
+        )}
+        {studioView === 'export' && (
+          <Suspense fallback={<div className="editor-loading" role="status">{copy.creating}</div>}>
+            <ExportStep
+              locale={locale}
+              schema={schema}
+              onOpenDiagram={() => setStudioView('diagram')}
+              onOpenClassicExport={() => setExportOpen(true)}
+            />
+          </Suspense>
+        )}
         {/* VIEW 1: FULL-SCREEN MYSQL WORKBENCH ERD DIAGRAM */}
         {studioView === 'diagram' && (
           <div className="diagram-fullscreen-layout">
             <div className="diagram-main-split">
               <main className="canvas-area" aria-label={copy.canvas}>
+                <Suspense fallback={<div className="editor-loading" role="status">{copy.creating}</div>}>
                 <DiagramCanvas
                   schema={schema}
                   selection={selection}
@@ -827,6 +1026,7 @@ export default function App() {
                   dark={dark}
                   onDiagramExportReady={registerDiagramExporter}
                 />
+                </Suspense>
               </main>
 
               {/* Collapsible Slide-Over Inspector Drawer */}
@@ -898,6 +1098,19 @@ export default function App() {
                 </aside>
               )}
             </div>
+            <Suspense fallback={null}>
+              <DiagramInfoPanel
+                locale={locale}
+                schema={schema}
+                decisions={flowDecisions}
+                review={flowReview}
+                mode={flowMode}
+                privacy={flowPrivacy}
+                onModeChange={setFlowMode}
+                onPrivacyChange={setFlowPrivacy}
+                onApplyPatch={applyApprovedPatch}
+              />
+            </Suspense>
           </div>
         )}
 

@@ -4,7 +4,18 @@ import type { AIProgress } from './types';
 
 export type { AIProgress };
 
-export const DEFAULT_CLIENT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_CLIENT_GEMINI_MODEL = 'gemini-2.5-flash';
+
+const API_KEY_STORAGE_KEY = 'erdforge-gemini-key';
+const MODEL_STORAGE_KEY = 'erdforge-gemini-model';
+// Previous default model name; stored preferences pointing at it are migrated.
+const LEGACY_DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+
+function normalizeStoredModel(model: string | null | undefined): string {
+  const trimmed = model?.trim();
+  if (!trimmed || trimmed === LEGACY_DEFAULT_GEMINI_MODEL) return DEFAULT_CLIENT_GEMINI_MODEL;
+  return trimmed;
+}
 
 export class AIRequestError extends Error {
   constructor(public readonly code: string, public readonly status: number, message: string) {
@@ -37,11 +48,28 @@ export interface EditProposalInput {
 
 export function getStoredAIConfig(): { apiKey: string; model: string } {
   try {
-    if (typeof localStorage === 'undefined') return { apiKey: '', model: DEFAULT_CLIENT_GEMINI_MODEL };
-    return {
-      apiKey: localStorage.getItem('erdforge-gemini-key')?.trim() ?? '',
-      model: localStorage.getItem('erdforge-gemini-model')?.trim() || DEFAULT_CLIENT_GEMINI_MODEL,
-    };
+    // The user's API key lives only in sessionStorage (cleared with the tab).
+    // Migrate any legacy localStorage copy once, then remove it from there.
+    let apiKey = '';
+    if (typeof sessionStorage !== 'undefined') {
+      apiKey = sessionStorage.getItem(API_KEY_STORAGE_KEY)?.trim() ?? '';
+    }
+    let model: string | null = null;
+    if (typeof localStorage !== 'undefined') {
+      const legacyKey = localStorage.getItem(API_KEY_STORAGE_KEY)?.trim();
+      if (legacyKey) {
+        if (!apiKey && typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem(API_KEY_STORAGE_KEY, legacyKey);
+          apiKey = legacyKey;
+        }
+        localStorage.removeItem(API_KEY_STORAGE_KEY);
+      }
+      model = localStorage.getItem(MODEL_STORAGE_KEY);
+      if (model?.trim() === LEGACY_DEFAULT_GEMINI_MODEL) {
+        localStorage.setItem(MODEL_STORAGE_KEY, DEFAULT_CLIENT_GEMINI_MODEL);
+      }
+    }
+    return { apiKey, model: normalizeStoredModel(model) };
   } catch {
     return { apiKey: '', model: DEFAULT_CLIENT_GEMINI_MODEL };
   }
@@ -49,10 +77,16 @@ export function getStoredAIConfig(): { apiKey: string; model: string } {
 
 export function saveStoredAIConfig(apiKey: string, model: string): void {
   try {
-    if (typeof localStorage === 'undefined') return;
-    if (apiKey.trim()) localStorage.setItem('erdforge-gemini-key', apiKey.trim());
-    else localStorage.removeItem('erdforge-gemini-key');
-    localStorage.setItem('erdforge-gemini-model', model.trim() || DEFAULT_CLIENT_GEMINI_MODEL);
+    if (typeof sessionStorage !== 'undefined') {
+      if (apiKey.trim()) sessionStorage.setItem(API_KEY_STORAGE_KEY, apiKey.trim());
+      else sessionStorage.removeItem(API_KEY_STORAGE_KEY);
+    }
+    if (typeof localStorage !== 'undefined') {
+      // Never persist the key in localStorage; clear any legacy copy.
+      localStorage.removeItem(API_KEY_STORAGE_KEY);
+      // The model name is not sensitive, so it stays a durable preference.
+      localStorage.setItem(MODEL_STORAGE_KEY, normalizeStoredModel(model));
+    }
   } catch {
     // Ignore storage errors in private browsing
   }

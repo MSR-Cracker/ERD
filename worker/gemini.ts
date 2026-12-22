@@ -8,10 +8,9 @@ const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models
 const PROVIDER_TIMEOUT_MS = 40_000;
 const MAX_ATTEMPTS = 3;
 const MAX_PROVIDER_ERROR_CHARS = 2_000;
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
 const FALLBACK_UPSTREAM_MODELS = [
-  'gemini-2.5-flash',
   'gemini-2.0-flash',
   'gemini-2.5-flash-lite',
   'gemini-1.5-flash',
@@ -235,7 +234,7 @@ export async function generateValidatedPatch(input: {
         signal: controller.signal,
       });
 
-      // If the upstream v1beta endpoint returns 404 (e.g. model alias like gemini-3.8-flash)
+      // If the upstream v1beta endpoint returns 404 (e.g. an unknown model alias)
       // or 400 (because responseJsonSchema is too complex for v1beta), fall back seamlessly to
       // live free-tier models with responseMimeType: 'application/json'
       if (!response.ok && (response.status === 404 || response.status === 400)) {
@@ -402,6 +401,133 @@ export async function generateReviewExplanation(input: {
         continue;
       }
       throw error instanceof AIServiceError ? error : new AIServiceError('AI_NETWORK', 503, 'Gemini could not be reached after bounded retries. Try again shortly.');
+    } finally {
+      cleanup();
+    }
+  }
+  throw lastTransient ?? new AIServiceError('AI_PROVIDER_UNAVAILABLE', 503, 'Gemini is temporarily unavailable. Try again shortly.');
+}
+
+/**
+ * Generic staged-pipeline call (POST /api/ai/stage): prompt in, JSON out.
+ * Uses non-streaming generateContent with responseMimeType application/json
+ * and, when the caller supplies a JSON schema, responseJsonSchema. If Gemini
+ * rejects the schema (400) or the model alias (404), retries once without the
+ * schema (JSON mime only) and then across the known fallback models — the
+ * same degradation strategy as generateValidatedPatch. The raw model text is
+ * returned unparsed; the caller decides how to surface it, and the client
+ * Zod-validates it with one correction retry.
+ */
+export async function generateStageJson(input: {
+  env: GeminiEnvironment;
+  systemPrompt: string;
+  userPrompt: string;
+  jsonSchema?: Record<string, unknown>;
+  signal: AbortSignal;
+}): Promise<string> {
+  const { apiKey, model } = validateGeminiConfiguration(input.env);
+  if (input.systemPrompt.length + input.userPrompt.length > MAX_MODEL_CONTEXT_CHARS) {
+    throw new AIServiceError('AI_CONTEXT_TOO_LARGE', 413, 'The staged AI prompt exceeds the configured context limit. Shorten the description or use the local pipeline.');
+  }
+
+  const buildBody = (withSchema: boolean): string => JSON.stringify({
+    systemInstruction: { parts: [{ text: input.systemPrompt }] },
+    contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
+    generationConfig: {
+      temperature: 0.1,
+      maxOutputTokens: 8192,
+      responseMimeType: 'application/json',
+      ...(withSchema && input.jsonSchema ? { responseJsonSchema: input.jsonSchema } : {}),
+    },
+  });
+
+  const callModel = async (candidateModel: string, withSchema: boolean, signal: AbortSignal): Promise<Response> => fetch(
+    `${GEMINI_API_BASE}/${encodeURIComponent(candidateModel)}:generateContent`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, Accept: 'application/json' },
+      body: buildBody(withSchema),
+      signal,
+    },
+  );
+
+  let lastTransient: AIServiceError | undefined;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    if (input.signal.aborted) throw new AIServiceError('AI_CANCELLED', 499, 'The AI request was cancelled.');
+    const { controller, cleanup } = makeProviderController(input.signal);
+    try {
+      let response = await callModel(model, true, controller.signal);
+      if (!response.ok && (response.status === 400 || response.status === 404)) {
+        // Schema too complex for this model, or unknown model alias:
+        // degrade to JSON-mime-only, then to fallback models.
+        const degraded = await callModel(model, false, controller.signal);
+        if (degraded.ok) {
+          response = degraded;
+        } else {
+          for (const candidateModel of FALLBACK_UPSTREAM_MODELS) {
+            if (controller.signal.aborted) break;
+            const candidateResp = await callModel(candidateModel, false, controller.signal);
+            if (candidateResp.ok) {
+              response = candidateResp;
+              break;
+            }
+          }
+        }
+      }
+      if (!response.ok) {
+        let providerPayload: unknown = null;
+        try {
+          providerPayload = JSON.parse((await response.text()).slice(0, MAX_PROVIDER_ERROR_CHARS)) as unknown;
+        } catch {
+          providerPayload = null;
+        }
+        const failure = providerError(response.status, providerPayload);
+        if (response.status >= 500 && attempt < MAX_ATTEMPTS - 1) {
+          lastTransient = failure;
+          await sleep(retryDelay(response.headers.get('Retry-After'), attempt), input.signal);
+          continue;
+        }
+        if (response.status === 429 && response.headers.has('Retry-After') && !/quota|resource_exhausted|daily/i.test(errorText(providerPayload)) && attempt < MAX_ATTEMPTS - 1) {
+          lastTransient = failure;
+          await sleep(retryDelay(response.headers.get('Retry-After'), attempt), input.signal);
+          continue;
+        }
+        throw failure;
+      }
+      const payload = await response.json().catch(() => null) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        error?: { message?: string; status?: number; code?: string };
+      } | null;
+      if (payload?.error) throw streamProviderError(payload.error);
+      const text = payload?.candidates?.[0]?.content?.parts?.map((part) => part.text ?? '').join('') ?? '';
+      if (!text.trim()) throw new AIServiceError('AI_EMPTY_OUTPUT', 502, 'Gemini returned no staged result. No changes were applied.');
+      return text;
+    } catch (error) {
+      if (input.signal.aborted) throw new AIServiceError('AI_CANCELLED', 499, 'The AI request was cancelled.');
+      if (controller.signal.aborted) {
+        const timeout = new AIServiceError('AI_TIMEOUT', 504, 'The Gemini request timed out. Try again.');
+        if (attempt < MAX_ATTEMPTS - 1) {
+          lastTransient = timeout;
+          await sleep(retryDelay(null, attempt), input.signal);
+          continue;
+        }
+        throw timeout;
+      }
+      if (error instanceof AIServiceError) {
+        if (['AI_KEY_INVALID', 'AI_QUOTA', 'AI_PROVIDER_REJECTED', 'AI_EMPTY_OUTPUT', 'AI_PROVIDER_STREAM_ERROR', 'AI_CANCELLED'].includes(error.code)) throw error;
+        if (attempt < MAX_ATTEMPTS - 1) {
+          lastTransient = error;
+          await sleep(retryDelay(null, attempt), input.signal);
+          continue;
+        }
+        throw error;
+      }
+      if (attempt < MAX_ATTEMPTS - 1) {
+        lastTransient = new AIServiceError('AI_NETWORK', 503, 'The Gemini network request failed temporarily.');
+        await sleep(retryDelay(null, attempt), input.signal);
+        continue;
+      }
+      throw new AIServiceError('AI_NETWORK', 503, 'Gemini could not be reached after bounded retries. Try again shortly.');
     } finally {
       cleanup();
     }

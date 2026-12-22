@@ -49,7 +49,7 @@ const wirePatch = {
 function env(options: { key?: string; limited?: boolean; limiter?: AIWorkerEnvironment['AI_RATE_LIMITER'] } = {}): AIWorkerEnvironment {
   return {
     ...(options.key === undefined ? {} : { GEMINI_API_KEY: options.key }),
-    GEMINI_MODEL: 'gemini-3.8-flash',
+    GEMINI_MODEL: 'gemini-2.5-flash',
     AI_RATE_LIMITER: options.limiter ?? { limit: vi.fn(async () => ({ success: !options.limited })) },
   };
 }
@@ -87,10 +87,10 @@ afterEach(() => {
 });
 
 describe('Worker AI routes', () => {
-  it('defaults to gemini-3.8-flash when GEMINI_MODEL is omitted', () => {
-    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-3.8-flash');
+  it('defaults to gemini-2.5-flash when GEMINI_MODEL is omitted', () => {
+    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-2.5-flash');
     const cfg = validateGeminiConfiguration({ GEMINI_API_KEY: 'k'.repeat(32) });
-    expect(cfg.model).toBe('gemini-3.8-flash');
+    expect(cfg.model).toBe('gemini-2.5-flash');
   });
 
   it('returns the explicit missing-key error and never contacts Gemini', async () => {
@@ -224,7 +224,11 @@ describe('Worker AI routes', () => {
   });
 
   it('times out a hung fetch, performs only bounded retries and returns a clear timeout error', async () => {
-    vi.useFakeTimers();
+    // Fake only setTimeout/clearTimeout/Date (provider timeout + backoff).
+    // The default fake-timer set also fakes setImmediate/queueMicrotask,
+    // which deadlocks Node's fetch body stream reading in readBoundedJson
+    // before any timer can advance — that was the pre-existing failure.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const fetchMock = vi.fn((_input: Request | string | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
       const signal = init?.signal;
       if (!signal) {
@@ -236,7 +240,12 @@ describe('Worker AI routes', () => {
     vi.stubGlobal('fetch', fetchMock);
     const response = await handleAIRequest(makeRequest(parseRequest()), env({ key: 'k'.repeat(32) }), '/api/parse');
     const bodyPromise = response.text();
-    await vi.runAllTimersAsync();
+    // Bounded timer advancement: each attempt has a 40s provider timeout
+    // plus a short retry backoff; 3 attempts fit in 150s of fake time.
+    // Assertions below are unchanged from the original test.
+    for (let step = 0; step < 6; step += 1) {
+      await vi.advanceTimersByTimeAsync(25_000);
+    }
     const body = await bodyPromise;
     expect(body).toContain('AI_TIMEOUT');
     expect(body).toContain('The Gemini request timed out. Try again.');
@@ -266,5 +275,70 @@ describe('Worker AI routes', () => {
     expect(body).toContain('event: result');
     expect(body).toContain('"name":"Category"');
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('stage route requires privacy acknowledgement and never contacts Gemini without it', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const request = new Request('https://erdforge.test/api/ai/stage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' },
+      body: JSON.stringify({ stage: 'requirements', language: 'ar', systemPrompt: 'sys', userPrompt: 'وصف' }),
+    });
+    const response = await handleAIRequest(request, env({ key: 'k'.repeat(32) }), '/api/ai/stage');
+    expect(response.status).toBe(400);
+    expect((await response.json() as { error: string }).error).toBe('INVALID_STAGE_REQUEST');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('stage route returns parsed JSON result and forwards the JSON schema to Gemini', async () => {
+    const fetchMock = vi.fn(async (_input: Request | string | URL, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as {
+        generationConfig?: { responseMimeType?: string; responseJsonSchema?: { type?: string } };
+      };
+      expect(sent.generationConfig?.responseMimeType).toBe('application/json');
+      expect(sent.generationConfig?.responseJsonSchema?.type).toBe('object');
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ title: 'Shop' }) }] }, finishReason: 'STOP' }],
+      }), { headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const request = new Request('https://erdforge.test/api/ai/stage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' },
+      body: JSON.stringify({
+        stage: 'requirements', language: 'en', systemPrompt: 'sys', userPrompt: 'A shop',
+        jsonSchema: { type: 'object', properties: { title: { type: 'string' } } },
+        privacyAcknowledged: true,
+      }),
+    });
+    const response = await handleAIRequest(request, env({ key: 'k'.repeat(32) }), '/api/ai/stage');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ result: { title: 'Shop' } });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('stage route degrades to JSON-mime-only when Gemini rejects the schema', async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return new Response(JSON.stringify({ error: { message: 'schema too complex' } }), { status: 400 });
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: '{"title":"Shop"}' }] }, finishReason: 'STOP' }],
+      }), { headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const request = new Request('https://erdforge.test/api/ai/stage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' },
+      body: JSON.stringify({
+        stage: 'eer', language: 'en', systemPrompt: 'sys', userPrompt: 'A shop',
+        jsonSchema: { type: 'object' }, privacyAcknowledged: true,
+      }),
+    });
+    const response = await handleAIRequest(request, env({ key: 'k'.repeat(32) }), '/api/ai/stage');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ result: { title: 'Shop' } });
+    expect(calls).toBe(2);
   });
 });

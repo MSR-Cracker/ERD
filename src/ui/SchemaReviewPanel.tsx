@@ -1,3 +1,4 @@
+import './review.css';
 import { useMemo, useState } from 'react';
 import { Activity, Check, CircleAlert, CircleHelp, LoaderCircle, ShieldCheck, Sparkles, Wrench, X } from 'lucide-react';
 import { requestReviewExplanation } from '../ai/reviewExplanation';
