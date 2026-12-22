@@ -53,7 +53,7 @@ cp .dev.vars.example .dev.vars
 Edit `.dev.vars` and set your Google AI Studio key if you want to test optional Gemini features locally:
 ```ini
 GEMINI_API_KEY=your_real_gemini_api_key_from_google_ai_studio
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.8-flash
 ```
 > **Note**: `GEMINI_API_KEY` is read exclusively inside the Cloudflare Worker via `env.GEMINI_API_KEY` and is never exposed in client bundles or any `VITE_` variable. If `GEMINI_API_KEY` is omitted, all local features work normally and AI routes return `AI_NOT_CONFIGURED`.
 

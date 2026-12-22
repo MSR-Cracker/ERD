@@ -5,16 +5,48 @@ import { MAX_MODEL_CONTEXT_CHARS } from './prompt';
 import { GEMINI_PATCH_RESPONSE_SCHEMA, parseGeminiJsonText, repairAndNormalizePatch } from './responseSchema';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const PROVIDER_TIMEOUT_MS = 40_000;
+const PROVIDER_TIMEOUT_MS = 25_000;
 const MAX_ATTEMPTS = 3;
 const MAX_PROVIDER_ERROR_CHARS = 2_000;
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+// Dec 2026: gemini-2.5-flash/pro are deprecated and silently rerouted to
+// 3.x models that reject/ignore legacy parameters; gemini-2.0-flash and
+// gemini-1.5-flash are shut down. Pin current models explicitly.
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 
 const FALLBACK_UPSTREAM_MODELS = [
-  'gemini-2.0-flash',
+  'gemini-3.5-flash-lite',
   'gemini-2.5-flash-lite',
-  'gemini-1.5-flash',
 ];
+
+// Configured/stored legacy names are migrated instead of being sent upstream,
+// where they would 404 (new keys) or reroute to a model with different rules.
+const LEGACY_MODEL_MIGRATIONS: Record<string, string> = {
+  'gemini-2.5-flash': 'gemini-3.8-flash',
+  'gemini-2.5-pro': 'gemini-3.8-flash',
+  'gemini-2.0-flash': 'gemini-3.5-flash-lite',
+  'gemini-1.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-1.5-pro': 'gemini-3.8-flash',
+};
+
+export function normalizeGeminiModel(model: string): string {
+  return LEGACY_MODEL_MIGRATIONS[model.trim().toLowerCase()] ?? model.trim();
+}
+
+/** 3.x models use thinkingLevel and ignore/reject legacy sampling knobs. */
+function generationConfigFor(model: string, extra: Record<string, unknown>): Record<string, unknown> {
+  const is3x = /^gemini-3\./.test(model);
+  return {
+    maxOutputTokens: 8192,
+    ...(is3x ? { thinkingConfig: { thinkingLevel: 'medium' } } : { temperature: 0.1 }),
+    ...extra,
+  };
+}
+
+function logProviderFailure(model: string, status: number, payload: unknown): void {
+  // Safe diagnostics: status + provider message only, never keys or prompts.
+  const detail = errorText(payload).replace(/AIza[\w-]{10,}/g, '[redacted]').slice(0, 500);
+  console.error(JSON.stringify({ event: 'gemini_provider_error', model, status, detail }));
+}
 
 export type { AIProgress };
 
@@ -39,7 +71,7 @@ export function validateGeminiConfiguration(env: GeminiEnvironment): { apiKey: s
   if (!apiKey) throw new AIServiceError('AI_NOT_CONFIGURED', 503, 'AI is not configured. Set GEMINI_API_KEY as a Cloudflare Secret.');
   if (apiKey.length < 20) throw new AIServiceError('AI_KEY_INVALID', 401, 'The AI key is invalid or still a placeholder. Update GEMINI_API_KEY in Cloudflare.');
 
-  const model = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  const model = normalizeGeminiModel(env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL);
   if (!/^[A-Za-z0-9._-]{1,100}$/.test(model)) throw new AIServiceError('AI_MODEL_INVALID', 503, 'The configured Gemini model name is invalid. Update GEMINI_MODEL in Wrangler.');
   return { apiKey, model };
 }
@@ -87,7 +119,10 @@ function providerError(status: number, payload: unknown): AIServiceError {
   if (status === 400 && /api key|credential/i.test(detail)) {
     return new AIServiceError('AI_KEY_INVALID', 401, 'The AI key is invalid or still a placeholder. Update GEMINI_API_KEY in Cloudflare.');
   }
-  return new AIServiceError('AI_PROVIDER_REJECTED', 502, 'Gemini rejected the request. Check the model setting or retry with a simpler schema request.');
+  if (status === 404 || /no longer available|not found|not supported/i.test(detail)) {
+    return new AIServiceError('AI_MODEL_UNAVAILABLE', 502, 'The configured Gemini model is unavailable or retired. Update GEMINI_MODEL to a current model (for example gemini-3.8-flash). / نموذج Gemini المضبوط غير متاح أو تم إيقافه، حدّث GEMINI_MODEL لنموذج حالي.');
+  }
+  return new AIServiceError('AI_PROVIDER_REJECTED', 502, 'Gemini rejected the request. Try again, or continue with the local pipeline. / رفض Gemini الطلب، حاول مرة أخرى أو أكمل بالوضع المحلي.');
 }
 
 function streamProviderError(error: { message?: string; status?: number; code?: string } | undefined): AIServiceError {
@@ -213,12 +248,10 @@ export async function generateValidatedPatch(input: {
   const requestBody = JSON.stringify({
     systemInstruction: { parts: [{ text: input.systemInstruction }] },
     contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
-    generationConfig: {
-      temperature: 0.1,
-      maxOutputTokens: 8192,
+    generationConfig: generationConfigFor(model, {
       responseMimeType: 'application/json',
       responseJsonSchema: GEMINI_PATCH_RESPONSE_SCHEMA,
-    },
+    }),
   });
   let lastTransient: AIServiceError | undefined;
 
@@ -238,16 +271,14 @@ export async function generateValidatedPatch(input: {
       // or 400 (because responseJsonSchema is too complex for v1beta), fall back seamlessly to
       // live free-tier models with responseMimeType: 'application/json'
       if (!response.ok && (response.status === 404 || response.status === 400)) {
-        const fallbackBody = JSON.stringify({
-          systemInstruction: { parts: [{ text: input.systemInstruction }] },
-          contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
-          generationConfig: {
-            temperature: 0.1,
-            maxOutputTokens: 8192,
-            responseMimeType: 'application/json',
-          },
-        });
         for (const candidateModel of FALLBACK_UPSTREAM_MODELS) {
+          const fallbackBody = JSON.stringify({
+            systemInstruction: { parts: [{ text: input.systemInstruction }] },
+            contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
+            generationConfig: generationConfigFor(candidateModel, {
+              responseMimeType: 'application/json',
+            }),
+          });
           if (controller.signal.aborted) break;
           const fallbackUrl = `${GEMINI_API_BASE}/${encodeURIComponent(candidateModel)}:streamGenerateContent?alt=sse`;
           const candidateResp = await fetch(fallbackUrl, {
@@ -272,6 +303,7 @@ export async function generateValidatedPatch(input: {
         } catch {
           providerPayload = null;
         }
+        logProviderFailure(model, response.status, providerPayload);
         const failure = providerError(response.status, providerPayload);
         if (response.status >= 500 && attempt < MAX_ATTEMPTS - 1) {
           lastTransient = failure;
@@ -314,7 +346,7 @@ export async function generateValidatedPatch(input: {
         throw timeout;
       }
       if (error instanceof AIServiceError) {
-        if (input.signal.aborted || error.code === 'AI_KEY_INVALID' || error.code === 'AI_QUOTA' || error.code === 'AI_PROVIDER_REJECTED' || error.code === 'AI_PATCH_INVALID' || error.code === 'AI_EMPTY_OUTPUT' || error.code === 'AI_EMPTY_STREAM' || error.code === 'AI_STREAM_INVALID' || error.code === 'AI_PROVIDER_STREAM_ERROR') throw error;
+        if (input.signal.aborted || error.code === 'AI_KEY_INVALID' || error.code === 'AI_QUOTA' || (error.code === 'AI_PROVIDER_REJECTED' || error.code === 'AI_MODEL_UNAVAILABLE') || error.code === 'AI_PATCH_INVALID' || error.code === 'AI_EMPTY_OUTPUT' || error.code === 'AI_EMPTY_STREAM' || error.code === 'AI_STREAM_INVALID' || error.code === 'AI_PROVIDER_STREAM_ERROR') throw error;
         if (error.code === 'AI_CANCELLED') throw error;
         if (error.code === 'AI_TIMEOUT' && attempt < MAX_ATTEMPTS - 1) {
           lastTransient = error;
@@ -354,7 +386,7 @@ export async function generateReviewExplanation(input: {
   const requestBody = JSON.stringify({
     systemInstruction: { parts: [{ text: systemInstruction }] },
     contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
-    generationConfig: { temperature: 0.2, maxOutputTokens: 220 },
+    generationConfig: { ...generationConfigFor(model, {}), maxOutputTokens: 220 },
   });
   let lastTransient: AIServiceError | undefined;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
@@ -370,6 +402,7 @@ export async function generateReviewExplanation(input: {
       if (!response.ok) {
         let payload: unknown = null;
         try { payload = JSON.parse((await response.text()).slice(0, MAX_PROVIDER_ERROR_CHARS)) as unknown; } catch { payload = null; }
+        logProviderFailure(model, response.status, payload);
         const failure = providerError(response.status, payload);
         if (response.status >= 500 && attempt < MAX_ATTEMPTS - 1) {
           lastTransient = failure;
@@ -394,7 +427,7 @@ export async function generateReviewExplanation(input: {
         if (attempt < MAX_ATTEMPTS - 1) { lastTransient = timeout; await sleep(retryDelay(null, attempt), input.signal); continue; }
         throw timeout;
       }
-      if (error instanceof AIServiceError && ['AI_KEY_INVALID', 'AI_QUOTA', 'AI_PROVIDER_REJECTED', 'AI_PROVIDER_STREAM_ERROR', 'AI_EMPTY_OUTPUT', 'AI_STREAM_INVALID'].includes(error.code)) throw error;
+      if (error instanceof AIServiceError && ['AI_KEY_INVALID', 'AI_QUOTA', 'AI_PROVIDER_REJECTED', 'AI_MODEL_UNAVAILABLE', 'AI_PROVIDER_STREAM_ERROR', 'AI_EMPTY_OUTPUT', 'AI_STREAM_INVALID'].includes(error.code)) throw error;
       if (attempt < MAX_ATTEMPTS - 1) {
         lastTransient = error instanceof AIServiceError ? error : new AIServiceError('AI_NETWORK', 503, 'The Gemini network request failed temporarily.');
         await sleep(retryDelay(null, attempt), input.signal);
@@ -430,15 +463,13 @@ export async function generateStageJson(input: {
     throw new AIServiceError('AI_CONTEXT_TOO_LARGE', 413, 'The staged AI prompt exceeds the configured context limit. Shorten the description or use the local pipeline.');
   }
 
-  const buildBody = (withSchema: boolean): string => JSON.stringify({
+  const buildBody = (candidateModel: string, withSchema: boolean): string => JSON.stringify({
     systemInstruction: { parts: [{ text: input.systemPrompt }] },
     contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
-    generationConfig: {
-      temperature: 0.1,
-      maxOutputTokens: 8192,
+    generationConfig: generationConfigFor(candidateModel, {
       responseMimeType: 'application/json',
       ...(withSchema && input.jsonSchema ? { responseJsonSchema: input.jsonSchema } : {}),
-    },
+    }),
   });
 
   const callModel = async (candidateModel: string, withSchema: boolean, signal: AbortSignal): Promise<Response> => fetch(
@@ -446,7 +477,7 @@ export async function generateStageJson(input: {
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, Accept: 'application/json' },
-      body: buildBody(withSchema),
+      body: buildBody(candidateModel, withSchema),
       signal,
     },
   );
@@ -481,6 +512,7 @@ export async function generateStageJson(input: {
         } catch {
           providerPayload = null;
         }
+        logProviderFailure(model, response.status, providerPayload);
         const failure = providerError(response.status, providerPayload);
         if (response.status >= 500 && attempt < MAX_ATTEMPTS - 1) {
           lastTransient = failure;
@@ -514,7 +546,7 @@ export async function generateStageJson(input: {
         throw timeout;
       }
       if (error instanceof AIServiceError) {
-        if (['AI_KEY_INVALID', 'AI_QUOTA', 'AI_PROVIDER_REJECTED', 'AI_EMPTY_OUTPUT', 'AI_PROVIDER_STREAM_ERROR', 'AI_CANCELLED'].includes(error.code)) throw error;
+        if (['AI_KEY_INVALID', 'AI_QUOTA', 'AI_PROVIDER_REJECTED', 'AI_MODEL_UNAVAILABLE', 'AI_EMPTY_OUTPUT', 'AI_PROVIDER_STREAM_ERROR', 'AI_CANCELLED'].includes(error.code)) throw error;
         if (attempt < MAX_ATTEMPTS - 1) {
           lastTransient = error;
           await sleep(retryDelay(null, attempt), input.signal);

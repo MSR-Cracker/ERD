@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SchemaModel } from '../src/model/types';
 import { handleAIRequest, MAX_AI_BODY_BYTES, type AIWorkerEnvironment } from '../worker/ai';
-import { DEFAULT_GEMINI_MODEL, validateGeminiConfiguration } from '../worker/gemini';
+import { DEFAULT_GEMINI_MODEL, generateStageJson, normalizeGeminiModel, validateGeminiConfiguration } from '../worker/gemini';
 
 const emptySchema: SchemaModel = {
   version: 1,
@@ -49,7 +49,7 @@ const wirePatch = {
 function env(options: { key?: string; limited?: boolean; limiter?: AIWorkerEnvironment['AI_RATE_LIMITER'] } = {}): AIWorkerEnvironment {
   return {
     ...(options.key === undefined ? {} : { GEMINI_API_KEY: options.key }),
-    GEMINI_MODEL: 'gemini-2.5-flash',
+    GEMINI_MODEL: 'gemini-3.8-flash',
     AI_RATE_LIMITER: options.limiter ?? { limit: vi.fn(async () => ({ success: !options.limited })) },
   };
 }
@@ -87,10 +87,10 @@ afterEach(() => {
 });
 
 describe('Worker AI routes', () => {
-  it('defaults to gemini-2.5-flash when GEMINI_MODEL is omitted', () => {
-    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-2.5-flash');
+  it('defaults to gemini-3.8-flash when GEMINI_MODEL is omitted', () => {
+    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-3.8-flash');
     const cfg = validateGeminiConfiguration({ GEMINI_API_KEY: 'k'.repeat(32) });
-    expect(cfg.model).toBe('gemini-2.5-flash');
+    expect(cfg.model).toBe('gemini-3.8-flash');
   });
 
   it('returns the explicit missing-key error and never contacts Gemini', async () => {
@@ -261,7 +261,7 @@ describe('Worker AI routes', () => {
       };
       expect(sent.contents?.[0]?.parts?.[0]?.text).toContain('Category');
       expect(sent.systemInstruction?.parts?.[0]?.text).toContain('schema-diff component');
-      expect(sent.generationConfig?.temperature).toBe(0.1);
+      expect(sent.generationConfig?.temperature).toBeUndefined(); // 3.x models ignore/reject legacy sampling knobs
       expect(sent.generationConfig?.maxOutputTokens).toBe(8192);
       expect(sent.generationConfig?.responseMimeType).toBe('application/json');
       expect(sent.generationConfig?.responseJsonSchema?.additionalProperties).toBe(false);
@@ -340,5 +340,51 @@ describe('Worker AI routes', () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ result: { title: 'Shop' } });
     expect(calls).toBe(2);
+  });
+});
+
+
+describe('Gemini model migration and provider errors', () => {
+  it('migrates retired configured models to current ones', () => {
+    expect(normalizeGeminiModel('gemini-2.5-flash')).toBe('gemini-3.8-flash');
+    expect(normalizeGeminiModel('gemini-2.0-flash')).toBe('gemini-3.5-flash-lite');
+    expect(normalizeGeminiModel('gemini-1.5-flash')).toBe('gemini-3.5-flash-lite');
+    expect(normalizeGeminiModel('gemini-3.8-flash')).toBe('gemini-3.8-flash');
+    const cfg = validateGeminiConfiguration({ GEMINI_API_KEY: 'x'.repeat(30), GEMINI_MODEL: 'gemini-2.5-flash' });
+    expect(cfg.model).toBe('gemini-3.8-flash');
+  });
+
+  it('sends thinkingLevel and no temperature to 3.x models', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: '{"title":"ok"}' }] } }],
+    }), { headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const text = await generateStageJson({
+      env: { GEMINI_API_KEY: 'x'.repeat(30) },
+      systemPrompt: 'sys', userPrompt: 'user',
+      jsonSchema: { type: 'object', properties: { title: { type: 'string' } } },
+      signal: new AbortController().signal,
+    });
+    expect(text).toContain('ok');
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toContain('gemini-3.8-flash:generateContent');
+    const body = JSON.parse(String(init.body)) as { generationConfig: Record<string, unknown> };
+    expect(body.generationConfig.temperature).toBeUndefined();
+    expect(body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'medium' });
+    expect(body.generationConfig.responseJsonSchema).toBeDefined();
+  });
+
+  it('maps a retired-model 404 to AI_MODEL_UNAVAILABLE after bounded fallbacks', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      error: { code: 404, message: 'This model is no longer available to new users.', status: 'NOT_FOUND' },
+    }), { status: 404, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(generateStageJson({
+      env: { GEMINI_API_KEY: 'x'.repeat(30) },
+      systemPrompt: 'sys', userPrompt: 'user',
+      signal: new AbortController().signal,
+    })).rejects.toMatchObject({ code: 'AI_MODEL_UNAVAILABLE' });
+    // primary + degraded + 2 fallbacks, no 3x retry loop
+    expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(4);
   });
 });
