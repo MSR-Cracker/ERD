@@ -219,7 +219,7 @@ describe('Worker AI routes', () => {
     const response = await handleAIRequest(makeRequest(parseRequest()), env({ key: 'k'.repeat(32) }), '/api/parse');
     const body = await response.text();
     expect(body).toContain('event: result');
-    expect(body).toContain('Retrying Gemini');
+    expect(body).toContain('faster Gemini model');
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -240,16 +240,18 @@ describe('Worker AI routes', () => {
     vi.stubGlobal('fetch', fetchMock);
     const response = await handleAIRequest(makeRequest(parseRequest()), env({ key: 'k'.repeat(32) }), '/api/parse');
     const bodyPromise = response.text();
-    // Bounded timer advancement: each attempt has a 40s provider timeout
-    // plus a short retry backoff; 3 attempts fit in 150s of fake time.
-    // Assertions below are unchanged from the original test.
-    for (let step = 0; step < 6; step += 1) {
-      await vi.advanceTimersByTimeAsync(25_000);
+    // One primary attempt (20s) + one fast fallback (15s): worst case ~35s,
+    // not the old 3x25s=76s wait.
+    for (let step = 0; step < 4; step += 1) {
+      await vi.advanceTimersByTimeAsync(10_000);
     }
     const body = await bodyPromise;
     expect(body).toContain('AI_TIMEOUT');
-    expect(body).toContain('The Gemini request timed out. Try again.');
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(body).toContain('Gemini took too long to respond');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const urls = fetchMock.mock.calls.map((call) => String(call[0]));
+    expect(urls[0]).toContain('gemini-3.8-flash');
+    expect(urls[1]).toContain('gemini-3.5-flash-lite');
   });
 
   it('streams progress and a typed patch after Gemini JSON-schema output passes Zod and model-integrity validation', async () => {
@@ -262,7 +264,7 @@ describe('Worker AI routes', () => {
       expect(sent.contents?.[0]?.parts?.[0]?.text).toContain('Category');
       expect(sent.systemInstruction?.parts?.[0]?.text).toContain('schema-diff component');
       expect(sent.generationConfig?.temperature).toBeUndefined(); // 3.x models ignore/reject legacy sampling knobs
-      expect(sent.generationConfig?.maxOutputTokens).toBe(8192);
+      expect(sent.generationConfig?.maxOutputTokens).toBe(4096);
       expect(sent.generationConfig?.responseMimeType).toBe('application/json');
       expect(sent.generationConfig?.responseJsonSchema?.additionalProperties).toBe(false);
       return upstreamStream();
@@ -318,7 +320,7 @@ describe('Worker AI routes', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('stage route degrades to JSON-mime-only when Gemini rejects the schema', async () => {
+  it('stage route falls back to flash-lite JSON-mime-only when Gemini rejects the schema', async () => {
     let calls = 0;
     const fetchMock = vi.fn(async () => {
       calls += 1;
@@ -370,8 +372,38 @@ describe('Gemini model migration and provider errors', () => {
     expect(url).toContain('gemini-3.8-flash:generateContent');
     const body = JSON.parse(String(init.body)) as { generationConfig: Record<string, unknown> };
     expect(body.generationConfig.temperature).toBeUndefined();
-    expect(body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'medium' });
+    expect(body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'low' });
+    expect(body.generationConfig.maxOutputTokens).toBe(2048);
     expect(body.generationConfig.responseJsonSchema).toBeDefined();
+  });
+
+  it('falls back to flash-lite with minimal thinking on primary timeout', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    let calls = 0;
+    const fetchMock = vi.fn((_input: Request | string | URL, init?: RequestInit) => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: '{"title":"ok"}' }] } }],
+      }), { headers: { 'Content-Type': 'application/json' } }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const promise = generateStageJson({
+      env: { GEMINI_API_KEY: 'x'.repeat(30) },
+      systemPrompt: 'sys', userPrompt: 'user',
+      signal: new AbortController().signal,
+    });
+    await vi.advanceTimersByTimeAsync(21_000);
+    await expect(promise).resolves.toContain('ok');
+    expect(calls).toBe(2);
+    const [url, init] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(url).toContain('gemini-3.5-flash-lite:generateContent');
+    const body = JSON.parse(String(init.body)) as { generationConfig: Record<string, unknown> };
+    expect(body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'minimal' });
   });
 
   it('maps a retired-model 404 to AI_MODEL_UNAVAILABLE after bounded fallbacks', async () => {
@@ -384,7 +416,7 @@ describe('Gemini model migration and provider errors', () => {
       systemPrompt: 'sys', userPrompt: 'user',
       signal: new AbortController().signal,
     })).rejects.toMatchObject({ code: 'AI_MODEL_UNAVAILABLE' });
-    // primary + degraded + 2 fallbacks, no 3x retry loop
-    expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(4);
+    // primary + one fast fallback, no retry loop
+    expect(fetchMock.mock.calls.length).toBe(2);
   });
 });

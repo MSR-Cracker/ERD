@@ -5,18 +5,15 @@ import { MAX_MODEL_CONTEXT_CHARS } from './prompt';
 import { GEMINI_PATCH_RESPONSE_SCHEMA, parseGeminiJsonText, repairAndNormalizePatch } from './responseSchema';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const PROVIDER_TIMEOUT_MS = 25_000;
-const MAX_ATTEMPTS = 3;
+const PRIMARY_TIMEOUT_MS = 20_000;
+const FALLBACK_TIMEOUT_MS = 15_000;
+const FAST_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const MAX_PROVIDER_ERROR_CHARS = 2_000;
 // Dec 2026: gemini-2.5-flash/pro are deprecated and silently rerouted to
 // 3.x models that reject/ignore legacy parameters; gemini-2.0-flash and
 // gemini-1.5-flash are shut down. Pin current models explicitly.
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 
-const FALLBACK_UPSTREAM_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-2.5-flash-lite',
-];
 
 // Configured/stored legacy names are migrated instead of being sent upstream,
 // where they would 404 (new keys) or reroute to a model with different rules.
@@ -33,13 +30,26 @@ export function normalizeGeminiModel(model: string): string {
 }
 
 /** 3.x models use thinkingLevel and ignore/reject legacy sampling knobs. */
-function generationConfigFor(model: string, extra: Record<string, unknown>): Record<string, unknown> {
+function generationConfigFor(model: string, extra: Record<string, unknown>, maxOutputTokens = 4096): Record<string, unknown> {
   const is3x = /^gemini-3\./.test(model);
+  // Structured JSON stages do not need deep reasoning: 'medium' (the 3.8
+  // default) was the main latency driver in live tests (25s timeouts x3).
+  // 3.8-flash rejects 'minimal', so it gets 'low'; flash-lite supports
+  // 'minimal' (near-off thinking) and is the fast fallback.
+  const thinkingLevel = model.includes('flash-lite') ? 'minimal' : 'low';
   return {
-    maxOutputTokens: 8192,
-    ...(is3x ? { thinkingConfig: { thinkingLevel: 'medium' } } : { temperature: 0.1 }),
+    maxOutputTokens,
+    ...(is3x ? { thinkingConfig: { thinkingLevel } } : { temperature: 0.1 }),
     ...extra,
   };
+}
+
+/** One primary attempt + one fast fallback attempt. No full retry loops:
+ *  three 25s attempts made users wait ~76s before an AI_TIMEOUT. */
+function attemptPlan(model: string): Array<{ model: string; timeoutMs: number; isFallback: boolean }> {
+  const plan = [{ model, timeoutMs: PRIMARY_TIMEOUT_MS, isFallback: false }];
+  if (model !== FAST_FALLBACK_MODEL) plan.push({ model: FAST_FALLBACK_MODEL, timeoutMs: FALLBACK_TIMEOUT_MS, isFallback: true });
+  return plan;
 }
 
 function logProviderFailure(model: string, status: number, payload: unknown): void {
@@ -138,11 +148,11 @@ function streamProviderError(error: { message?: string; status?: number; code?: 
   return new AIServiceError('AI_PROVIDER_STREAM_ERROR', 502, 'Gemini ended the response with an error. No changes were applied.');
 }
 
-function makeProviderController(parentSignal: AbortSignal): { controller: AbortController; cleanup: () => void } {
+function makeProviderController(parentSignal: AbortSignal, timeoutMs: number = PRIMARY_TIMEOUT_MS): { controller: AbortController; cleanup: () => void } {
   const controller = new AbortController();
   const abortFromParent = () => controller.abort(parentSignal.reason);
   parentSignal.addEventListener('abort', abortFromParent, { once: true });
-  const timer = setTimeout(() => controller.abort(new DOMException('Gemini request timed out.', 'TimeoutError')), PROVIDER_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(new DOMException('Gemini request timed out.', 'TimeoutError')), timeoutMs);
   return {
     controller,
     cleanup: () => {
@@ -244,55 +254,31 @@ export async function generateValidatedPatch(input: {
   const contextLength = JSON.stringify(input.currentSchema).length + input.prompt.length;
   if (contextLength > MAX_MODEL_CONTEXT_CHARS) throw new AIServiceError('AI_CONTEXT_TOO_LARGE', 413, 'The current schema is too large for an AI proposal. Continue with local parsing or reduce the schema context.');
 
-  const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-  const requestBody = JSON.stringify({
-    systemInstruction: { parts: [{ text: input.systemInstruction }] },
-    contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
-    generationConfig: generationConfigFor(model, {
-      responseMimeType: 'application/json',
-      responseJsonSchema: GEMINI_PATCH_RESPONSE_SCHEMA,
-    }),
-  });
+  const plan = attemptPlan(model);
+  const MAX_ATTEMPTS = plan.length;
   let lastTransient: AIServiceError | undefined;
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     if (input.signal.aborted) throw new AIServiceError('AI_CANCELLED', 499, 'The AI request was cancelled.');
-    const { controller, cleanup } = makeProviderController(input.signal);
+    const { controller, cleanup } = makeProviderController(input.signal, plan[attempt]!.timeoutMs);
     try {
-      await input.onProgress({ phase: attempt ? 'retrying' : 'connecting', message: attempt ? `Retrying Gemini (${attempt + 1}/${MAX_ATTEMPTS})…` : 'Connecting securely to Gemini…' });
-      let response = await fetch(url, {
+      await input.onProgress({ phase: attempt ? 'retrying' : 'connecting', message: attempt ? 'Trying a faster Gemini model…' : 'Connecting securely to Gemini…' });
+      const attemptModel = plan[attempt]!.model;
+      const url = `${GEMINI_API_BASE}/${encodeURIComponent(attemptModel)}:streamGenerateContent?alt=sse`;
+      const requestBody = JSON.stringify({
+        systemInstruction: { parts: [{ text: input.systemInstruction }] },
+        contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
+        generationConfig: generationConfigFor(attemptModel, {
+          responseMimeType: 'application/json',
+          ...(plan[attempt]!.isFallback ? {} : { responseJsonSchema: GEMINI_PATCH_RESPONSE_SCHEMA }),
+        }),
+      });
+      const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, Accept: 'text/event-stream' },
         body: requestBody,
         signal: controller.signal,
       });
-
-      // If the upstream v1beta endpoint returns 404 (e.g. an unknown model alias)
-      // or 400 (because responseJsonSchema is too complex for v1beta), fall back seamlessly to
-      // live free-tier models with responseMimeType: 'application/json'
-      if (!response.ok && (response.status === 404 || response.status === 400)) {
-        for (const candidateModel of FALLBACK_UPSTREAM_MODELS) {
-          const fallbackBody = JSON.stringify({
-            systemInstruction: { parts: [{ text: input.systemInstruction }] },
-            contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
-            generationConfig: generationConfigFor(candidateModel, {
-              responseMimeType: 'application/json',
-            }),
-          });
-          if (controller.signal.aborted) break;
-          const fallbackUrl = `${GEMINI_API_BASE}/${encodeURIComponent(candidateModel)}:streamGenerateContent?alt=sse`;
-          const candidateResp = await fetch(fallbackUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, Accept: 'text/event-stream' },
-            body: fallbackBody,
-            signal: controller.signal,
-          });
-          if (candidateResp.ok) {
-            response = candidateResp;
-            break;
-          }
-        }
-      }
 
       if (!response.ok) {
         let providerPayload: unknown = null;
@@ -305,7 +291,7 @@ export async function generateValidatedPatch(input: {
         }
         logProviderFailure(model, response.status, providerPayload);
         const failure = providerError(response.status, providerPayload);
-        if (response.status >= 500 && attempt < MAX_ATTEMPTS - 1) {
+        if ((response.status === 400 || response.status === 404 || response.status >= 500) && attempt < MAX_ATTEMPTS - 1) {
           lastTransient = failure;
           await sleep(retryDelay(response.headers.get('Retry-After'), attempt), input.signal);
           continue;
@@ -337,7 +323,7 @@ export async function generateValidatedPatch(input: {
     } catch (error) {
       if (input.signal.aborted) throw new AIServiceError('AI_CANCELLED', 499, 'The AI request was cancelled.');
       if (controller.signal.aborted) {
-        const timeout = new AIServiceError('AI_TIMEOUT', 504, 'The Gemini request timed out. Try again.');
+        const timeout = new AIServiceError('AI_TIMEOUT', 504, 'Gemini took too long to respond, even on the faster fallback model. Try again, or continue with the local pipeline. / استغرق Gemini وقتًا طويلًا حتى مع النموذج الأسرع، حاول مرة أخرى أو أكمل بالوضع المحلي.');
         if (attempt < MAX_ATTEMPTS - 1) {
           lastTransient = timeout;
           await sleep(retryDelay(null, attempt), input.signal);
@@ -346,7 +332,7 @@ export async function generateValidatedPatch(input: {
         throw timeout;
       }
       if (error instanceof AIServiceError) {
-        if (input.signal.aborted || error.code === 'AI_KEY_INVALID' || error.code === 'AI_QUOTA' || (error.code === 'AI_PROVIDER_REJECTED' || error.code === 'AI_MODEL_UNAVAILABLE') || error.code === 'AI_PATCH_INVALID' || error.code === 'AI_EMPTY_OUTPUT' || error.code === 'AI_EMPTY_STREAM' || error.code === 'AI_STREAM_INVALID' || error.code === 'AI_PROVIDER_STREAM_ERROR') throw error;
+        if (input.signal.aborted || error.code === 'AI_KEY_INVALID' || error.code === 'AI_QUOTA' || error.code === 'AI_EMPTY_OUTPUT' || error.code === 'AI_EMPTY_STREAM' || error.code === 'AI_STREAM_INVALID' || error.code === 'AI_PROVIDER_STREAM_ERROR') throw error;
         if (error.code === 'AI_CANCELLED') throw error;
         if (error.code === 'AI_TIMEOUT' && attempt < MAX_ATTEMPTS - 1) {
           lastTransient = error;
@@ -381,18 +367,21 @@ export async function generateReviewExplanation(input: {
 }): Promise<string> {
   const { apiKey, model } = validateGeminiConfiguration(input.env);
   if (input.prompt.length > 4_000) throw new AIServiceError('AI_CONTEXT_TOO_LARGE', 413, 'The review explanation context exceeds 4,000 characters.');
-  const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
   const systemInstruction = 'Explain one database-design review finding in plain language. Preserve uncertainty, never claim a functional dependency that is not supplied, do not edit or invent schema, and keep the response under 120 words.';
-  const requestBody = JSON.stringify({
-    systemInstruction: { parts: [{ text: systemInstruction }] },
-    contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
-    generationConfig: { ...generationConfigFor(model, {}), maxOutputTokens: 220 },
-  });
+  const plan = attemptPlan(model);
+  const MAX_ATTEMPTS = plan.length;
   let lastTransient: AIServiceError | undefined;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     if (input.signal.aborted) throw new AIServiceError('AI_CANCELLED', 499, 'The AI request was cancelled.');
-    const { controller, cleanup } = makeProviderController(input.signal);
+    const { controller, cleanup } = makeProviderController(input.signal, plan[attempt]!.timeoutMs);
     try {
+      const attemptModel = plan[attempt]!.model;
+      const url = `${GEMINI_API_BASE}/${encodeURIComponent(attemptModel)}:streamGenerateContent?alt=sse`;
+      const requestBody = JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
+        generationConfig: generationConfigFor(attemptModel, {}, 220),
+      });
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, Accept: 'text/event-stream' },
@@ -404,7 +393,7 @@ export async function generateReviewExplanation(input: {
         try { payload = JSON.parse((await response.text()).slice(0, MAX_PROVIDER_ERROR_CHARS)) as unknown; } catch { payload = null; }
         logProviderFailure(model, response.status, payload);
         const failure = providerError(response.status, payload);
-        if (response.status >= 500 && attempt < MAX_ATTEMPTS - 1) {
+        if ((response.status === 400 || response.status === 404 || response.status >= 500) && attempt < MAX_ATTEMPTS - 1) {
           lastTransient = failure;
           await sleep(retryDelay(response.headers.get('Retry-After'), attempt), input.signal);
           continue;
@@ -463,13 +452,15 @@ export async function generateStageJson(input: {
     throw new AIServiceError('AI_CONTEXT_TOO_LARGE', 413, 'The staged AI prompt exceeds the configured context limit. Shorten the description or use the local pipeline.');
   }
 
+  const promptChars = input.systemPrompt.length + input.userPrompt.length;
+  const maxOutputTokens = promptChars < 2_500 ? 2_048 : 4_096;
   const buildBody = (candidateModel: string, withSchema: boolean): string => JSON.stringify({
     systemInstruction: { parts: [{ text: input.systemPrompt }] },
     contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
     generationConfig: generationConfigFor(candidateModel, {
       responseMimeType: 'application/json',
       ...(withSchema && input.jsonSchema ? { responseJsonSchema: input.jsonSchema } : {}),
-    }),
+    }, maxOutputTokens),
   });
 
   const callModel = async (candidateModel: string, withSchema: boolean, signal: AbortSignal): Promise<Response> => fetch(
@@ -482,29 +473,16 @@ export async function generateStageJson(input: {
     },
   );
 
+  const plan = attemptPlan(model);
+  const MAX_ATTEMPTS = plan.length;
   let lastTransient: AIServiceError | undefined;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     if (input.signal.aborted) throw new AIServiceError('AI_CANCELLED', 499, 'The AI request was cancelled.');
-    const { controller, cleanup } = makeProviderController(input.signal);
+    const { controller, cleanup } = makeProviderController(input.signal, plan[attempt]!.timeoutMs);
     try {
-      let response = await callModel(model, true, controller.signal);
-      if (!response.ok && (response.status === 400 || response.status === 404)) {
-        // Schema too complex for this model, or unknown model alias:
-        // degrade to JSON-mime-only, then to fallback models.
-        const degraded = await callModel(model, false, controller.signal);
-        if (degraded.ok) {
-          response = degraded;
-        } else {
-          for (const candidateModel of FALLBACK_UPSTREAM_MODELS) {
-            if (controller.signal.aborted) break;
-            const candidateResp = await callModel(candidateModel, false, controller.signal);
-            if (candidateResp.ok) {
-              response = candidateResp;
-              break;
-            }
-          }
-        }
-      }
+      // Primary carries the JSON schema; the fast fallback drops it
+      // (JSON mime only) so a schema rejection also degrades gracefully.
+      const response = await callModel(plan[attempt]!.model, !plan[attempt]!.isFallback, controller.signal);
       if (!response.ok) {
         let providerPayload: unknown = null;
         try {
@@ -514,7 +492,7 @@ export async function generateStageJson(input: {
         }
         logProviderFailure(model, response.status, providerPayload);
         const failure = providerError(response.status, providerPayload);
-        if (response.status >= 500 && attempt < MAX_ATTEMPTS - 1) {
+        if ((response.status === 400 || response.status === 404 || response.status >= 500) && attempt < MAX_ATTEMPTS - 1) {
           lastTransient = failure;
           await sleep(retryDelay(response.headers.get('Retry-After'), attempt), input.signal);
           continue;
@@ -537,7 +515,7 @@ export async function generateStageJson(input: {
     } catch (error) {
       if (input.signal.aborted) throw new AIServiceError('AI_CANCELLED', 499, 'The AI request was cancelled.');
       if (controller.signal.aborted) {
-        const timeout = new AIServiceError('AI_TIMEOUT', 504, 'The Gemini request timed out. Try again.');
+        const timeout = new AIServiceError('AI_TIMEOUT', 504, 'Gemini took too long to respond, even on the faster fallback model. Try again, or continue with the local pipeline. / استغرق Gemini وقتًا طويلًا حتى مع النموذج الأسرع، حاول مرة أخرى أو أكمل بالوضع المحلي.');
         if (attempt < MAX_ATTEMPTS - 1) {
           lastTransient = timeout;
           await sleep(retryDelay(null, attempt), input.signal);
