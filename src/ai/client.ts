@@ -4,7 +4,7 @@ import type { AIProgress } from './types';
 
 export type { AIProgress };
 
-export const DEFAULT_CLIENT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_CLIENT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 const API_KEY_STORAGE_KEY = 'erdforge-gemini-key';
 const MODEL_STORAGE_KEY = 'erdforge-gemini-model';

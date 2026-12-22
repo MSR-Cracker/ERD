@@ -7,22 +7,22 @@ import { GEMINI_PATCH_RESPONSE_SCHEMA, parseGeminiJsonText, repairAndNormalizePa
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const PRIMARY_TIMEOUT_MS = 20_000;
 const FALLBACK_TIMEOUT_MS = 15_000;
-const FAST_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const FAST_FALLBACK_MODEL = 'gemini-2.5-flash-lite';
 const MAX_PROVIDER_ERROR_CHARS = 2_000;
 // Dec 2026: gemini-2.5-flash/pro are deprecated and silently rerouted to
 // 3.x models that reject/ignore legacy parameters; gemini-2.0-flash and
 // gemini-1.5-flash are shut down. Pin current models explicitly.
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 
 // Configured/stored legacy names are migrated instead of being sent upstream,
 // where they would 404 (new keys) or reroute to a model with different rules.
 const LEGACY_MODEL_MIGRATIONS: Record<string, string> = {
-  'gemini-2.5-flash': 'gemini-3.8-flash',
-  'gemini-2.5-pro': 'gemini-3.8-flash',
+  'gemini-2.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-2.5-pro': 'gemini-3.5-flash-lite',
   'gemini-2.0-flash': 'gemini-3.5-flash-lite',
   'gemini-1.5-flash': 'gemini-3.5-flash-lite',
-  'gemini-1.5-pro': 'gemini-3.8-flash',
+  'gemini-1.5-pro': 'gemini-3.5-flash-lite',
 };
 
 export function normalizeGeminiModel(model: string): string {
