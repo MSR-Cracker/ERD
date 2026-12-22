@@ -250,8 +250,8 @@ describe('Worker AI routes', () => {
     expect(body).toContain('Gemini took too long to respond');
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const urls = fetchMock.mock.calls.map((call) => String(call[0]));
-    expect(urls[0]).toContain('gemini-3.8-flash');
-    expect(urls[1]).toContain('gemini-2.5-flash-lite');
+    expect(urls[0]).toContain('gemini-3.5-flash-lite');
+    expect(urls[1]).toContain('gemini-3.5-flash:');
   });
 
   it('streams progress and a typed patch after Gemini JSON-schema output passes Zod and model-integrity validation', async () => {
@@ -351,7 +351,7 @@ describe('Gemini model migration and provider errors', () => {
     expect(normalizeGeminiModel('gemini-2.5-flash')).toBe('gemini-3.5-flash-lite');
     expect(normalizeGeminiModel('gemini-2.0-flash')).toBe('gemini-3.5-flash-lite');
     expect(normalizeGeminiModel('gemini-1.5-flash')).toBe('gemini-3.5-flash-lite');
-    expect(normalizeGeminiModel('gemini-3.8-flash')).toBe('gemini-3.8-flash');
+    expect(normalizeGeminiModel('gemini-3.8-flash')).toBe('gemini-3.5-flash-lite');
     const cfg = validateGeminiConfiguration({ GEMINI_API_KEY: 'x'.repeat(30), GEMINI_MODEL: 'gemini-2.5-flash' });
     expect(cfg.model).toBe('gemini-3.5-flash-lite');
   });
@@ -401,9 +401,9 @@ describe('Gemini model migration and provider errors', () => {
     await expect(promise).resolves.toContain('ok');
     expect(calls).toBe(2);
     const [url, init] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
-    expect(url).toContain('gemini-2.5-flash-lite:generateContent');
+    expect(url).toContain('gemini-3.5-flash:generateContent');
     const body = JSON.parse(String(init.body)) as { generationConfig: Record<string, unknown> };
-    expect(body.generationConfig.thinkingConfig).toBeUndefined();
+    expect(body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'low' });
   });
 
   it('maps a retired-model 404 to AI_MODEL_UNAVAILABLE after bounded fallbacks', async () => {
