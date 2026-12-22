@@ -1,9 +1,8 @@
 import { z } from 'zod';
 import { schemaModelSchema } from '../src/model/schema';
 import type { SchemaModel, SchemaPatch, SchemaPatchOperation } from '../src/model/types';
-import { AIServiceError, DEFAULT_GEMINI_MODEL, generateReviewExplanation, generateStageJson, validateGeminiConfiguration, type AIProgress, type GeminiEnvironment } from './gemini';
+import { AIServiceError, DEFAULT_GEMINI_MODEL, generateReviewExplanation, validateGeminiConfiguration, type AIProgress, type GeminiEnvironment } from './gemini';
 import { geminiProvider, type SchemaAIProvider } from './provider';
-import { corsHeaders } from './http';
 import { buildEditPrompt, buildParsePrompt, MAX_MODEL_CONTEXT_CHARS, MAX_PATCH_INSTRUCTION_CHARS, MAX_SCHEMA_CHARS } from './prompt';
 
 export const MAX_AI_BODY_BYTES = 512 * 1024;
@@ -65,22 +64,6 @@ const reviewExplanationRequestSchema = z.object({
   }).strict(),
 }).strict();
 
-const MAX_STAGE_SYSTEM_CHARS = 20_000;
-const MAX_STAGE_USER_CHARS = 160_000;
-const MAX_STAGE_SCHEMA_CHARS = 80_000;
-
-// Contract documented in src/ai/pipeline/client.ts (StageTransport):
-// POST /api/ai/stage { stage, language, systemPrompt, userPrompt, jsonSchema,
-// privacyAcknowledged: true } -> 200 { result } or { text }.
-const stageRequestSchema = z.object({
-  stage: z.enum(['requirements', 'eer', 'relational', 'review-commentary', 'chat-edit']),
-  language: z.enum(['ar', 'en']),
-  systemPrompt: z.string().min(1).max(MAX_STAGE_SYSTEM_CHARS),
-  userPrompt: z.string().min(1).max(MAX_STAGE_USER_CHARS),
-  jsonSchema: z.record(z.string(), z.unknown()).optional(),
-  privacyAcknowledged: z.literal(true),
-}).strict();
-
 export class AIRequestError extends Error {
   constructor(public readonly status: number, public readonly code: string, message: string) {
     super(message);
@@ -93,20 +76,18 @@ function logRequestTelemetry(requestId: string, pathname: string, status: number
   console.info(JSON.stringify({ requestId, route: pathname, status, durationMs }));
 }
 
-function jsonResponse(body: unknown, status = 200, requestId: string = crypto.randomUUID(), extraHeaders: Record<string, string> = {}, request?: Request): Response {
+function jsonResponse(body: unknown, status = 200, requestId: string = crypto.randomUUID(), extraHeaders: Record<string, string> = {}): Response {
   const headers = new Headers(extraHeaders);
   headers.set('Content-Type', 'application/json; charset=utf-8');
   headers.set('Cache-Control', 'no-store');
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('X-Request-Id', requestId);
-  if (request) {
-    for (const [name, value] of Object.entries(corsHeaders(request))) headers.set(name, value);
-  }
+  headers.set('Access-Control-Allow-Origin', '*');
   return new Response(JSON.stringify(body), { status, headers });
 }
 
-function errorResponse(error: AIRequestError | AIServiceError, requestId: string, request?: Request): Response {
-  return jsonResponse({ error: error.code, message: error.message }, error.status, requestId, {}, request);
+function errorResponse(error: AIRequestError | AIServiceError, requestId: string): Response {
+  return jsonResponse({ error: error.code, message: error.message }, error.status, requestId);
 }
 
 async function readBoundedJson(request: Request): Promise<unknown> {
@@ -204,7 +185,6 @@ function buildFallbackPatchFromPartial(currentSchema: SchemaModel, partialModel?
 }
 
 function progressResponse(input: {
-  request: Request;
   requestId: string;
   pathname: string;
   startedAt: number;
@@ -281,7 +261,7 @@ function progressResponse(input: {
       'X-Content-Type-Options': 'nosniff',
       'X-Accel-Buffering': 'no',
       'X-Request-Id': input.requestId,
-      ...corsHeaders(input.request),
+      'Access-Control-Allow-Origin': '*',
     },
   });
 }
@@ -304,16 +284,16 @@ async function authorizeAndRateLimit(request: Request, env: AIWorkerEnvironment,
       ? await env.AI_RATE_LIMITER.limit({ key: ip })
       : defaultRateLimit(ip);
     if (!result.success) {
-      return jsonResponse({ error: 'RATE_LIMITED', message: 'AI request limit reached for this IP. Wait a minute and try again.' }, 429, requestId, { 'Retry-After': '60' }, request);
+      return jsonResponse({ error: 'RATE_LIMITED', message: 'AI request limit reached for this IP. Wait a minute and try again.' }, 429, requestId, { 'Retry-After': '60' });
     }
   } catch {
-    return jsonResponse({ error: 'RATE_LIMIT_UNAVAILABLE', message: 'AI requests are temporarily unavailable because rate limiting could not be confirmed.' }, 503, requestId, {}, request);
+    return jsonResponse({ error: 'RATE_LIMIT_UNAVAILABLE', message: 'AI requests are temporarily unavailable because rate limiting could not be confirmed.' }, 503, requestId);
   }
   try {
     validateGeminiConfiguration(env);
   } catch (error) {
-    if (error instanceof AIServiceError) return errorResponse(error, requestId, request);
-    return jsonResponse({ error: 'AI_NOT_CONFIGURED', message: 'AI is not configured. Set GEMINI_API_KEY as a Cloudflare Secret.' }, 503, requestId, {}, request);
+    if (error instanceof AIServiceError) return errorResponse(error, requestId);
+    return jsonResponse({ error: 'AI_NOT_CONFIGURED', message: 'AI is not configured. Set GEMINI_API_KEY as a Cloudflare Secret.' }, 503, requestId);
   }
   return undefined;
 }
@@ -328,7 +308,7 @@ export async function handleAIRequest(
   const startedAt = Date.now();
   if (request.method !== 'POST') {
     logRequestTelemetry(requestId, pathname, 405, startedAt);
-    return jsonResponse({ error: 'METHOD_NOT_ALLOWED', message: 'Use POST for AI requests.' }, 405, requestId, { Allow: 'POST' }, request);
+    return jsonResponse({ error: 'METHOD_NOT_ALLOWED', message: 'Use POST for AI requests.' }, 405, requestId, { Allow: 'POST' });
   }
   const env = resolveEffectiveEnv(request, rawEnv);
   const denied = await authorizeAndRateLimit(request, env, requestId);
@@ -339,29 +319,6 @@ export async function handleAIRequest(
 
   try {
     const body = await readBoundedJson(request);
-    if (pathname === '/api/ai/stage') {
-      const parsed = stageRequestSchema.safeParse(body);
-      if (!parsed.success) throw new AIRequestError(400, 'INVALID_STAGE_REQUEST', 'Provide a valid pipeline stage, prompts, optional JSON schema and explicit privacy acknowledgement.');
-      const input = parsed.data;
-      if (input.jsonSchema && JSON.stringify(input.jsonSchema).length > MAX_STAGE_SCHEMA_CHARS) {
-        throw new AIRequestError(413, 'STAGE_SCHEMA_TOO_LARGE', 'The stage JSON schema exceeds the size limit.');
-      }
-      const text = await generateStageJson({
-        env,
-        systemPrompt: input.systemPrompt,
-        userPrompt: input.userPrompt,
-        ...(input.jsonSchema ? { jsonSchema: input.jsonSchema } : {}),
-        signal: request.signal,
-      });
-      logRequestTelemetry(requestId, pathname, 200, startedAt);
-      // Prefer a parsed result; if the model text is not valid JSON, hand the
-      // raw text back so the client can run its correction retry.
-      try {
-        return jsonResponse({ result: JSON.parse(text) as unknown }, 200, requestId, {}, request);
-      } catch {
-        return jsonResponse({ text }, 200, requestId, {}, request);
-      }
-    }
     if (pathname === '/api/ai/explain') {
       const parsed = reviewExplanationRequestSchema.safeParse(body);
       if (!parsed.success) throw new AIRequestError(400, 'INVALID_EXPLANATION_REQUEST', 'Provide one review finding and explicitly acknowledge sharing that finding with Gemini.');
@@ -376,7 +333,7 @@ export async function handleAIRequest(
       ].filter(Boolean).join('\n');
       const explanation = await generateReviewExplanation({ env, prompt, signal: request.signal });
       logRequestTelemetry(requestId, pathname, 200, startedAt);
-      return jsonResponse({ explanation }, 200, requestId, {}, request);
+      return jsonResponse({ explanation }, 200, requestId);
     }
     if (pathname === '/api/parse') {
       if (body && typeof body === 'object' && !Array.isArray(body)) {
@@ -401,7 +358,6 @@ export async function handleAIRequest(
       });
       validateContextSize(input.currentSchema, prompt.input, input.partialModel);
       return progressResponse({
-        request,
         requestId,
         pathname,
         startedAt,
@@ -425,13 +381,13 @@ export async function handleAIRequest(
     const input = parsed.data;
     const prompt = buildEditPrompt({ instruction: input.instruction, currentSchema: input.schema });
     validateContextSize(input.schema, prompt.input);
-    return progressResponse({ request, requestId, pathname, startedAt, env, currentSchema: input.schema, systemInstruction: prompt.systemInstruction, prompt: prompt.input, provider });
+    return progressResponse({ requestId, pathname, startedAt, env, currentSchema: input.schema, systemInstruction: prompt.systemInstruction, prompt: prompt.input, provider });
   } catch (error) {
     if (error instanceof AIRequestError || error instanceof AIServiceError) {
       logRequestTelemetry(requestId, pathname, error.status, startedAt);
-      return errorResponse(error, requestId, request);
+      return errorResponse(error, requestId);
     }
     logRequestTelemetry(requestId, pathname, 400, startedAt);
-    return jsonResponse({ error: 'AI_REQUEST_FAILED', message: 'The AI request could not be prepared. No schema changes were applied.' }, 400, requestId, {}, request);
+    return jsonResponse({ error: 'AI_REQUEST_FAILED', message: 'The AI request could not be prepared. No schema changes were applied.' }, 400, requestId);
   }
 }

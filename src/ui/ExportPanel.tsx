@@ -1,4 +1,3 @@
-import '../exporters/exporter.css';
 import { useEffect, useState } from 'react';
 import { ArrowDownToLine, Check, CheckCircle2, FileCode2, FileImage, FileText, LoaderCircle, Lock, X } from 'lucide-react';
 import type { SchemaModel } from '../model/types';

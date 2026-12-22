@@ -1,6 +1,6 @@
 # ERDForge — AI-Assisted ERD Design & Visualization Studio
 
-ERDForge is a local-first Entity-Relationship Diagram (ERD) design, review, and export studio built with React 18, strict TypeScript, Vite, Tailwind CSS, Zustand, Dexie (IndexedDB), `@xyflow/react`, ELK.js, and Cloudflare Workers.
+ERDForge is a local-first Entity-Relationship Diagram (ERD) design, review, and export studio built with React 18, strict TypeScript, Vite, Tailwind CSS, Zustand, Dexie (IndexedDB), `@xyflow/react`, ELK.js, Monaco Editor, and Cloudflare Workers.
 
 A new installation opens to a **blank project**—no bundled Pharmacy Chain or other demo schema is injected. Start by describing a database to Gemini, pasting SQL/JSON/DBML, importing a schema file, or adding tables directly on the canvas. The visual editor supports draggable table cards, table-to-table relationship creation, schema review, undo/redo, and SQL/diagram export.
 
@@ -53,7 +53,7 @@ cp .dev.vars.example .dev.vars
 Edit `.dev.vars` and set your Google AI Studio key if you want to test optional Gemini features locally:
 ```ini
 GEMINI_API_KEY=your_real_gemini_api_key_from_google_ai_studio
-GEMINI_MODEL=gemini-3.8-flash
+GEMINI_MODEL=gemini-2.5-flash
 ```
 > **Note**: `GEMINI_API_KEY` is read exclusively inside the Cloudflare Worker via `env.GEMINI_API_KEY` and is never exposed in client bundles or any `VITE_` variable. If `GEMINI_API_KEY` is omitted, all local features work normally and AI routes return `AI_NOT_CONFIGURED`.
 
@@ -111,4 +111,4 @@ To replace the placeholder key with a real Google AI Studio key:
 ## Gemini Free-Tier Limits & Privacy Notice
 
 - **Free-tier rate & quota limits**: The Cloudflare Worker enforces per-IP rate limiting (via the `AI_RATE_LIMITER` binding or built-in isolate sliding window), a 512 KiB request body cap, a 100,000-character schema source cap, an 8,000-character edit instruction cap, bounded retries on transient `5xx`/`429` responses with `Retry-After` backoff, and a 40-second upstream timeout. When Google AI Studio free-tier rate or daily quota limits (`429 RESOURCE_EXHAUSTED`) are reached, ERDForge surfaces a clear `AI_QUOTA` message without losing any local work.
-- **Google free-tier data usage notice**: When using a free-tier Google Gemini API key, **free-tier Gemini inputs and generated outputs may be used by Google to improve its products and may be reviewed by human reviewers**. ERDForge requires explicit user acknowledgement before transmitting any schema text or review finding to Gemini, never logs schemas, prompts, or completions in the Worker. A user-supplied Gemini key entered in Settings is kept only in `sessionStorage` (cleared when the tab closes; any legacy `localStorage` copy is migrated and removed) (logging only `requestId`, `route`, `status`, and `durationMs`), and never applies AI changes without per-operation user review.
+- **Google free-tier data usage notice**: When using a free-tier Google Gemini API key, **free-tier Gemini inputs and generated outputs may be used by Google to improve its products and may be reviewed by human reviewers**. ERDForge requires explicit user acknowledgement before transmitting any schema text or review finding to Gemini, never logs schemas, prompts, or completions in the Worker (logging only `requestId`, `route`, `status`, and `durationMs`), and never applies AI changes without per-operation user review.

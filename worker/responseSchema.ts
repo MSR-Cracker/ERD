@@ -120,7 +120,7 @@ const entityWireSchema: z.ZodType<EntityWire> = z.object({
   isSpecializationOf: z.string().nullable().default(null),
   subjectAreaId: z.string().nullable().default(null),
   notes: z.string().default(''),
-}).strict() as z.ZodType<EntityWire>;
+}).strict();
 
 const relationshipWireSchema: z.ZodType<RelationshipWire> = z.object({
   id: z.string().min(1),
@@ -135,7 +135,7 @@ const relationshipWireSchema: z.ZodType<RelationshipWire> = z.object({
   onDelete: z.enum(['NO ACTION', 'CASCADE', 'RESTRICT', 'SET NULL']).default('NO ACTION'),
   onUpdate: z.enum(['NO ACTION', 'CASCADE', 'RESTRICT', 'SET NULL']).default('CASCADE'),
   notes: z.string().default(''),
-}).strict() as z.ZodType<RelationshipWire>;
+}).strict();
 
 const nullableChange = <T extends z.ZodTypeAny>(schema: T) => schema.nullable().optional();
 const changeWireSchema = z.object({
