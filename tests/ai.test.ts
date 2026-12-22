@@ -87,10 +87,10 @@ afterEach(() => {
 });
 
 describe('Worker AI routes', () => {
-  it('defaults to gemini-3.5-flash-lite when GEMINI_MODEL is omitted', () => {
-    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-3.5-flash-lite');
+  it('defaults to gemini-3.8-flash when GEMINI_MODEL is omitted', () => {
+    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-3.8-flash');
     const cfg = validateGeminiConfiguration({ GEMINI_API_KEY: 'k'.repeat(32) });
-    expect(cfg.model).toBe('gemini-3.5-flash-lite');
+    expect(cfg.model).toBe('gemini-3.8-flash');
   });
 
   it('returns the explicit missing-key error and never contacts Gemini', async () => {
@@ -250,7 +250,7 @@ describe('Worker AI routes', () => {
     expect(body).toContain('Gemini took too long to respond');
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const urls = fetchMock.mock.calls.map((call) => String(call[0]));
-    expect(urls[0]).toContain('gemini-3.5-flash-lite');
+    expect(urls[0]).toContain('gemini-3.8-flash');
     expect(urls[1]).toContain('gemini-3.5-flash:');
   });
 
@@ -351,7 +351,7 @@ describe('Gemini model migration and provider errors', () => {
     expect(normalizeGeminiModel('gemini-2.5-flash')).toBe('gemini-3.5-flash-lite');
     expect(normalizeGeminiModel('gemini-2.0-flash')).toBe('gemini-3.5-flash-lite');
     expect(normalizeGeminiModel('gemini-1.5-flash')).toBe('gemini-3.5-flash-lite');
-    expect(normalizeGeminiModel('gemini-3.8-flash')).toBe('gemini-3.5-flash-lite');
+    expect(normalizeGeminiModel('gemini-3.8-flash')).toBe('gemini-3.8-flash');
     const cfg = validateGeminiConfiguration({ GEMINI_API_KEY: 'x'.repeat(30), GEMINI_MODEL: 'gemini-2.5-flash' });
     expect(cfg.model).toBe('gemini-3.5-flash-lite');
   });
@@ -369,10 +369,10 @@ describe('Gemini model migration and provider errors', () => {
     });
     expect(text).toContain('ok');
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toContain('gemini-3.5-flash-lite:generateContent');
+    expect(url).toContain('gemini-3.8-flash:generateContent');
     const body = JSON.parse(String(init.body)) as { generationConfig: Record<string, unknown> };
     expect(body.generationConfig.temperature).toBeUndefined();
-    expect(body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'minimal' });
+    expect(body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'low' });
     expect(body.generationConfig.maxOutputTokens).toBe(2048);
     expect(body.generationConfig.responseJsonSchema).toBeDefined();
   });
